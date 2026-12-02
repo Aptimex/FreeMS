@@ -68,25 +68,11 @@ substitutions:
   pn532_data_rate: 1MHz
 
 
-# Adds Bambu Lab spool tag decoding alongside ESPHome's stock pn532_spi
-# readers, which stay completely unmodified. bambu_tag_reader is a separate SPI
-# device on each reader's CS pin with its own minimal PN532 protocol code, so
-# it depends only on ESPHome's public SPI API and not on the internals of the
-# pn532 component - upstream changes there cannot break it.
+# Custom component for reading encrypted Bambu tags
+# Based on the SPI API rather than pn532_spi to minimize breakage risk from NFC-related code updates
 external_components:
-  # Reads the component out of the components/ folder sitting next to the YAML
-  # being compiled. That folder therefore has to be copied onto the ESPHome
-  # host alongside these files - the path is resolved against the directory of
-  # the top-level config, not this one.
-  - source:
-      type: local
-      path: components
+  - source: github://Aptimex/freems
     components: [bambu_tag_reader]
-
-  # Replace the above component with this once public so you don't have to rely on a local folder manually added to the ESPHome config folder.
-  # Append @branch-or-tag to pin a version instead of main (refreshed daily)
-  # - source: github://Aptimex/ams-nfc
-  #   components: [bambu_tag_reader]
 
 globals:
   # Shared tag handling for every reader: skip the tag already on this reader,
