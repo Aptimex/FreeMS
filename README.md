@@ -155,9 +155,9 @@ Solder the output wires on the receiver to a USB-A female breakout board (red to
 
 ### Mounts
 
-3D print the mounts and cable clips. I strongly recommend using a heat-resistant filament like PETG, ABS, or ASA. PLA will **definitely** deform if you ever use the heated drying function. Currently mounts are only available for the AMS 2 Pro (not the original AMS). 
+Printable mounts for the AMS 2 Pro are available here: https://makerworld.com/en/models/3728790-freems-3rd-party-filament-rfid-for-ams-2-pro
 
-TODO upload and link those. 
+3D print the mounts and cable clips. I strongly recommend using a heat-resistant filament like PETG, ABS, or ASA. PLA will **definitely** deform if you ever use the heated drying function. Currently mounts are only available for the AMS 2 Pro (not the original AMS). 
 
 ## Flashing the ESP32
 
@@ -233,7 +233,7 @@ If you have an Android phone, you can use the [QRSPool Tag Builder](https://qrsp
 
 RFID tags should be placed approximately 60mm from the center of the spool (in accordance with the [OpenTag3D spec](https://opentag3d.info/spec.html#mechanical-standard)). If you have spools with diameters significantly less than the 200mm used by Bambu (and most other manufacturers these days), you may have to manually adjust this placement for the readers to get a reliable read. 
 
-A 3D-printable 60mm-radius ring is included in the 3D printable mounts model (TODO: re-link) to aid with placement. Make sure your NFC tag overlaps with the ring (the closer to the tag center, the better) for a reliable read on most spools.
+A 3D-printable 60mm-radius ring is included in the 3D printable mounts model (https://makerworld.com/en/models/3728790-freems-3rd-party-filament-rfid-for-ams-2-pro) to aid with placement. Make sure your NFC tag overlaps with the ring (the closer to the tag center, the better) for a reliable read on most spools.
 
 ![Ring aid](media/ring-aid.png)
 
