@@ -1,0 +1,90 @@
+esphome: # use your block
+  name: freems-device
+  friendly_name: FreeMS Device
+
+esp32:
+  board: wemos_d1_mini32
+
+# Enable logging
+logger:
+
+api: # use your block
+  encryption:
+    key: "bAsE64="
+
+ota: # use your block
+  - platform: esphome
+    encryption:
+
+wifi: # use your block
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "FreeMS-device"
+    password: "fdsaasdf"
+
+captive_portal:
+
+packages:
+  nfc-reader: !include freems-library.yaml
+
+# ==========================================
+# You can override any of the substitutions 
+# in freems-library.yaml here
+# ==========================================
+substitutions:
+  # Set to "false" to the disable the QRSpool interaction (use Home Assistant sensors only)
+  qrspool_enabled: "true"
+
+  # Your self-hosted QRSpool backend server (NOT QRSpool.com) and the bambu_config.json credentials to authenticate with. 
+  # All three must be set, but may be blank if qrspool_enabled is false. 
+  # Can be hardcoded here instead of in secrets if you want.
+  # qrspool_server_url: "https://my-domain.duckdns.org"
+  # qrspool_user: "myuser"
+  # qrspool_pass: "mypassword"
+  base_url: !secret qrspool_server_url
+  server_user: !secret qrspool_user
+  server_pass: !secret qrspool_pass
+
+  # Printer name these readers are attached to, matching a name in the server's bambu_config.json. 
+  # May be an empty string if your server only connects to a single printer.
+  printer_name: "my-printer"
+
+  # AMS unit these readers are mounted on, as reported by the QRSpool interface. 
+  # Typically 0 if only one is connected to the printer.
+  ams_id: "0"
+
+  # Set to "false" to disable reading/parsing Bambu's original filament tags
+  read_bambu_tags: "true"
+
+  # Set to "false" for self-signed server certs
+  verify_ssl: "true"
+
+  # Delay after reading a new tag before sending it to the server, to give the AMS time to resolve spool presence.
+  # AMS does not consider the slot present until after it finishes loading and trying to read its RFID tag.
+  # Server will respond with a retry message for filament change commands until that finishes.
+  # This does NOT block other tasks while waiting, so longer is safer.
+  send_delay: 25s
+
+  # Total POST retries per scan, and the wait between them. 
+  # Retries are only triggered when the server could not be reached at all, 
+  # or /setFilament responds with a retry message (such as due to missing filament or AMS busy trying to read Bambu tags).
+  retry_attempts: "3"
+  retry_delay: 5s
+
+  # Give up on a request after this long. The device stalls while one is in flight, so keep it short.
+  http_timeout: 8s
+  # Must stay > http_timeout to avoid board resets. Only set here because the default is lower than 8s.
+  http_watchdog_timeout: 15s
+
+  # DO NOT MODIFY THESE 4 LINES; these are the physical GPIO pin mappings, and MUST be defined before the next 4 lines.
+  jumper_j1: &J1 GPIO22
+  jumper_j2: &J2 GPIO21
+  jumper_j3: &J3 GPIO17
+  jumper_j4: &J4 GPIO16
+
+  # You MAY modify these lines; they control which physical jumper set each reader is plugged into.
+  reader_1_jumper: *J1
+  reader_2_jumper: *J2
+  reader_3_jumper: *J3
+  reader_4_jumper: *J4

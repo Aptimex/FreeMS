@@ -1,0 +1,598 @@
+# This file should be included in other files, NOT installed directly.
+# packages:
+#   nfc-reader: !include freems-library.yaml
+
+substitutions:
+  # Printer name these readers are attached to, matching a name in the server's bambu_config.json. 
+  # May be an empty string if your server only connects to a single printer.
+  printer_name: "default-printer-name"
+
+  # AMS unit these readers are mounted on, as reported by the QRSpool
+  # interface. Typically 0 if only one is connected to the printer.
+  ams_id: "0"
+
+  # Set to "false" to avoid reading/parsing Bambu's original filament tags
+  read_bambu_tags: "true"
+
+  # Set to "false" to disable HTTP POST (use Home Assistant sensors only)
+  qrspool_enabled: "true"
+
+  # Set to "false" for self-signed server certs
+  verify_ssl: "true"
+
+  # Give up on a request after this long. The device stalls while one is in flight, so keep it short.
+  http_timeout: 8s
+  # Must stay > http_timeout to avoid board resets. Only set here because the default is lower than 8s.
+  http_watchdog_timeout: 15s
+
+  # Delay after reading a tag before sending it to the server, to give the AMS time to resolve spool presence.
+  # AMS does not consider the slot present until after it finishes loading and trying to read its RFID tag.
+  # Printer will not accept filament change commands until that finishes.
+  # This does NOT block other tasks while waiting, so longer is safer.
+  send_delay: 25s
+
+  # Total POST retries per scan, and the wait between them. 
+  # Retries are only triggered when the server could not be reached at all, 
+  # or when it answers with an error containing a substring defined in qrspool_retry_errors.
+  retry_attempts: "3"
+  retry_delay: 5s
+
+  # Your self-hosted QRSpool backend server (NOT QRSpool.com) and the bambu_config.json credentials to authenticate with. 
+  # All three must be set, but may be blank if qrspool_enabled is false. 
+  # Can be hardcoded here instead of in secrets if you want.
+  # qrspool_server_url: "https://my-domain.duckdns.org"
+  # qrspool_user: "myuser"
+  # qrspool_pass: "mypassword"
+  base_url: !secret qrspool_server_url
+  server_user: !secret qrspool_user
+  server_pass: !secret qrspool_pass
+
+  # DO NOT MODIFY THESE 4 LINES; these are the physical GPIO pin mappings, and MUST be defined before the next 4 lines.
+  jumper_j1: &J1 GPIO22
+  jumper_j2: &J2 GPIO21
+  jumper_j3: &J3 GPIO17
+  jumper_j4: &J4 GPIO16
+
+  # You MAY modify these lines; they control which physical jumper set each reader is plugged into.
+  reader_1_jumper: *J1
+  reader_2_jumper: *J2
+  reader_3_jumper: *J3
+  reader_4_jumper: *J4
+
+  # How frequently readers should poll for tags. 
+  # Shorter is generally more reliable, but ~0.5s (2/sec) is the effective lower limit for the PN532 hardware over SPI.
+  pn532_poll_interval: 0.5s
+
+  # Data transfer rate for tag reads. Supposedly the 1MHz default can cause data loss for some people
+  # Set to  100kHz, 200kHz, 500kHz, or 1MHz (default)
+  pn532_data_rate: 1MHz
+
+
+# Adds Bambu Lab spool tag decoding alongside ESPHome's stock pn532_spi
+# readers, which stay completely unmodified. bambu_tag_reader is a separate SPI
+# device on each reader's CS pin with its own minimal PN532 protocol code, so
+# it depends only on ESPHome's public SPI API and not on the internals of the
+# pn532 component - upstream changes there cannot break it.
+external_components:
+  # Reads the component out of the components/ folder sitting next to the YAML
+  # being compiled. That folder therefore has to be copied onto the ESPHome
+  # host alongside these files - the path is resolved against the directory of
+  # the top-level config, not this one.
+  - source:
+      type: local
+      path: components
+    components: [bambu_tag_reader]
+
+  # Replace the above component with this once public so you don't have to rely on a local folder manually added to the ESPHome config folder.
+  # Append @branch-or-tag to pin a version instead of main (refreshed daily)
+  # - source: github://Aptimex/ams-nfc
+  #   components: [bambu_tag_reader]
+
+globals:
+  # Shared tag handling for every reader: skip the tag already on this reader,
+  # pull the NDEF text record out, keep it only if it is an OS1.0 filament
+  # string, publish both sensors and return the text to send. Returns the
+  # payload on success and "" otherwise, setting `failed` to tell the two
+  # empty cases apart - a repeat read, or a new UID whose data could not be
+  # read or parsed - since callers blink differently for each.
+  #
+  # Two kinds of tag arrive here. OpenSpool NTAGs carry an OS1.0 string in an
+  # NDEF text record and are read by ESPHome itself. Genuine Bambu spool tags
+  # are Mifare Classic with every sector locked by a key derived from the tag's
+  # own UID, so ESPHome reads them as an empty tag; that reader's
+  # bambu_tag_reader then re-reads them and renders the result as the same OS1.0 string. Both paths therefore
+  # converge before the sensors or the REST layer see anything. The second
+  # path is skipped entirely when ${read_bambu_tags} is false, leaving the
+  # NDEF-only behaviour the stock component gives.
+  #
+  # A UID is only recorded once its text record has been read too. Readers pick
+  # up the UID well before the record, and a UID recorded on its own would make
+  # the tag look already-seen forever, so its record would never be read.
+  #
+  # Both failure paths clear both sensors: a new UID means the spool changed, so
+  # the previous tag's values must not keep showing. Clearing to "" also keeps
+  # the dedupe open, since "" never matches a real UID - which matters because
+  # the retry is the next on_tag for that UID, and the driver only fires that
+  # once the tag has left the field and come back.
+  #
+  # Takes its sensors as parameters because id() is not expanded inside a
+  # global's initial_value.
+  - id: handle_tag
+    type: 'std::function<std::string(bambu_tag_reader::BambuTagReader*, const std::string&, const nfc::NfcTag&, text_sensor::TextSensor&, text_sensor::TextSensor&, bool&)>'
+    restore_value: false
+    initial_value: '[](bambu_tag_reader::BambuTagReader *bambu, const std::string &uid, const nfc::NfcTag &tag, text_sensor::TextSensor &uid_sensor, text_sensor::TextSensor &text_sensor, bool &failed) -> std::string {
+      failed = false;
+      if (uid_sensor.has_state() && uid_sensor.get_state() == uid) return "";
+      std::string content;
+      if (tag.has_ndef_message()) {
+        for (auto &r : tag.get_ndef_message()->get_records()) {
+          if (r->get_type() == "T") { content = r->get_payload(); }
+        }
+      }
+      if (content.empty() && ${read_bambu_tags}) {
+        content = bambu->read_os1();
+      }
+      if (content.empty()) {
+        ESP_LOGD("nfc", "%s: tag %s %s, not recording it", LOG_STR_ARG(uid_sensor.get_log_name()), uid.c_str(), ${read_bambu_tags} ? "is neither an NDEF text tag nor a Bambu spool tag" : "has no text record");
+        uid_sensor.publish_state("");
+        text_sensor.publish_state("");
+        failed = true;
+        return "";
+      }
+      if (content.rfind("OS1.0|", 0) != 0) {
+        ESP_LOGW("nfc", "%s: tag %s is not an OS1.0 filament tag, ignoring: %s", LOG_STR_ARG(uid_sensor.get_log_name()), uid.c_str(), content.c_str());
+        uid_sensor.publish_state("");
+        text_sensor.publish_state("");
+        failed = true;
+        return "";
+      }
+      ESP_LOGI("nfc", "%s: read tag %s -> %s", LOG_STR_ARG(uid_sensor.get_log_name()), uid.c_str(), content.c_str());
+      uid_sensor.publish_state(uid);
+      text_sensor.publish_state(content);
+      return content;
+    }'
+  # Set by log_response, read by the setFilament guard so that a failed printer
+  # switch cannot let filament settings land on the wrong printer. One global
+  # across four readers is safe because send_tag is single, its requests block,
+  # and it never yields: one scan's exchange finishes before the next starts.
+  - id: qrspool_ok
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+
+  # Set by log_response when the reply is one worth sending again. Separate from
+  # qrspool_ok because a retryable reply is still not a successful one, so both
+  # are false at once. Only setFilament's on_response reads it.
+  - id: qrspool_retryable
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+
+  # String(s) the server will return in errors when a retry is warranted.
+  - id: qrspool_retry_errors
+    type: std::vector<std::string>
+    restore_value: false
+    initial_value: '{"[retry]"}'
+
+http_request:
+  id: do_http
+  verify_ssl: ${verify_ssl}
+  timeout: ${http_timeout}
+  watchdog_timeout: ${http_watchdog_timeout}
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+  miso_pin: GPIO19
+
+# Rests off; blink_led pulses it on to signal activity.
+output:
+  - id: builtin_led
+    platform: gpio
+    pin:
+      number: GPIO2
+      # Most ESP32 D1 minis wire the built-in LED active-high (GPIO high =
+      # lit). If yours lights up backwards, flip this.
+      inverted: false
+
+script:
+  # Pulses the built-in LED on for `length` ms, then holds it off briefly.
+  # Callers use 100 for a finished tag read, 1000 for a finished filament
+  # change, and two 50s for a tag that could not be read or parsed.
+  #
+  # Queued, so blinks fired back to back each get a full pulse instead of
+  # cutting each other short. The trailing off time is part of the run and so
+  # delays the next queued one, which is what keeps a pair of blinks readable
+  # as two rather than merging into one long pulse - the next run would
+  # otherwise turn the LED back on in the same loop iteration this one ends in.
+  - id: blink_led
+    mode: queued
+    parameters:
+      length: int
+    then:
+      - output.turn_on: builtin_led
+      - delay: !lambda 'return (uint32_t) length;'
+      - output.turn_off: builtin_led
+      - delay: 100ms
+
+  # Classifies and echoes one QRSpool reply, so the "did this work" rule lives
+  # in one place. The body is what decides it: the server returns its errors as
+  # {"error": "..."} with HTTP 200, so the status says little on its own. It is
+  # still checked, because auth failures do come back as a real 401.
+  #
+  # A successful /setFilament only means the printer accepted the command;
+  # applying it takes several more seconds, which nothing here waits for.
+  - id: log_response
+    parameters:
+      what: string
+      status: int
+      body: string
+    then:
+      - lambda: |-
+          std::string msg = body;
+          while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) msg.pop_back();
+          bool http_ok = status >= 200 && status < 300;
+          // ArduinoJson ships with http_request, use it here
+          std::string error;
+          bool has_error = false;
+          bool parsed = json::parse_json(msg, [&](JsonObject root) -> bool {
+            if (root.isNull()) return false;
+            auto e = root["error"];
+            has_error = !e.isNull();
+            if (e.is<const char *>()) error = e.as<const char *>();
+            return true;
+          });
+          // Any "error" key means failure, as does a 2xx whose body did not parse
+          id(qrspool_ok) = http_ok && parsed && !has_error;
+          // Only specific errors are worth another attempt
+          id(qrspool_retryable) = false;
+          for (const auto &phrase : id(qrspool_retry_errors)) {
+            if (error.find(phrase) != std::string::npos) {
+              id(qrspool_retryable) = true;
+              break;
+            }
+          }
+          if (!http_ok) {
+            ESP_LOGE("nfc", "QRSpool %s failed: HTTP %d %s", what.c_str(), status, msg.c_str());
+          } else if (id(qrspool_retryable)) {
+            ESP_LOGW("nfc", "QRSpool %s returned a retryable error: %s", what.c_str(), msg.c_str());
+          } else if (!id(qrspool_ok)) {
+            ESP_LOGE("nfc", "QRSpool %s returned an error: %s", what.c_str(), msg.c_str());
+          } else {
+            ESP_LOGI("nfc", "QRSpool %s accepted: HTTP %d %s", what.c_str(), status, msg.c_str());
+          }
+
+  # Holds a scanned tag for ${send_delay}, then hands it to send_tag. on_tag
+  # calls this rather than send_tag directly, so the reader's callback returns
+  # at once and the wait happens in a delay action, which suspends only this run
+  # and leaves the rest of the device live.
+  #
+  # The wait cannot live in send_tag: that script is single, so a delay there
+  # would hold its one run for the whole wait and every other reader's scan
+  # would be dropped as already-running. parallel here so that slots waiting at
+  # the same time overlap instead of serialising, with max_runs above the four
+  # readers to cover a slot re-scanned while its previous send is still pending.
+  - id: queue_tag
+    mode: parallel
+    max_runs: 8
+    parameters:
+      payload: string
+      slot: int
+    then:
+      - if:
+          condition:
+            lambda: 'return ${qrspool_enabled} && !payload.empty();'
+          then:
+            - delay: ${send_delay}
+            - script.execute:
+                id: send_tag
+                payload: !lambda 'return payload;'
+                slot: !lambda 'return slot;'
+                attempt: !lambda 'return 1;'
+
+  # Waits ${retry_delay} and runs the scan again. Separate from send_tag, and
+  # parallel, for the same reasons as queue_tag: queued would make slots that
+  # fail together retry one after another, and the further that spreads out the
+  # more likely a slot is to change underneath its own retry.
+  - id: retry_tag
+    mode: parallel
+    max_runs: 8
+    parameters:
+      payload: string
+      slot: int
+      attempt: int
+    then:
+      - delay: ${retry_delay}
+      - script.execute:
+          id: send_tag
+          payload: !lambda 'return payload;'
+          slot: !lambda 'return slot;'
+          attempt: !lambda 'return attempt;'
+
+  # Applies one scanned tag through the QRSpool REST API: an optional
+  # POST /activePrinter to select the printer, then POST /setFilament with the
+  # filament fields parsed out of the payload. Splitting the tag string here
+  # mirrors the browser frontend - the client parses the tag, the server maps
+  # brand/type to a printer filament code.
+  #
+  # payload and slot are passed by value so readers firing back to back cannot
+  # post each other's payloads. slot is the 1-based reader number; QRSpool's
+  # slotID is 0-based, hence the -1.
+  #
+  # Every request goes out through here, first attempt and retries alike, so the
+  # guard below is where "is this tag still on the reader" belongs. Seconds pass
+  # before each attempt, and a spool swapped in that window would otherwise get
+  # the previous spool's settings written to its slot - possibly after its own
+  # send has already landed, since runs finish in delay order, not scan order.
+  # The text sensor alone is enough to check, because handle_tag always
+  # publishes or clears both sensors together. The guard logs from inside the
+  # condition, evaluated once per run, to keep the body below at one level.
+  - id: send_tag
+    parameters:
+      payload: string
+      slot: int
+      attempt: int
+    then:
+      - if:
+          condition:
+            lambda: |-
+              if (!${qrspool_enabled} || payload.empty()) return false;
+              text_sensor::TextSensor *s = slot == 1 ? id(nfc_text_slot1)
+                                         : slot == 2 ? id(nfc_text_slot2)
+                                         : slot == 3 ? id(nfc_text_slot3)
+                                                     : id(nfc_text_slot4);
+              if (s->has_state() && s->get_state() == payload) return true;
+              ESP_LOGW("nfc", "slot %d holds a different tag than when it was scanned, dropping the send of %s", slot, payload.c_str());
+              return false;
+          then:
+            # Cleared up front so that a printer switch which never answers
+            # (on_error, where log_response never runs) still blocks the write.
+            - lambda: 'id(qrspool_ok) = false;'
+            - if:
+                condition:
+                  lambda: 'return !std::string("${printer_name}").empty();'
+                then:
+                  - http_request.post:
+                      url: ${base_url}/activePrinter
+                      request_headers:
+                        # Kept in a static because header lambdas hand back a
+                        # const char* the caller reads after the lambda has
+                        # returned. base64_encode is ESPHome's own helper
+                        # (esphome/core/alloc_helpers.h as of 2026.7). The
+                        # anchor lets setFilament reuse this same header.
+                        Authorization: &qrspool_auth !lambda |-
+                          static const std::string CREDS = "${server_user}:${server_pass}";
+                          static const std::string AUTH = "Basic " + base64_encode((const uint8_t *) CREDS.data(), CREDS.size());
+                          return AUTH.c_str();
+                      json:
+                        name: "${printer_name}"
+                      # Needed for the response body to be readable, up to
+                      # max_response_buffer_size (1kB default).
+                      capture_response: true
+                      on_response:
+                        then:
+                          - script.execute:
+                              id: log_response
+                              what: "activePrinter ${printer_name}"
+                              status: !lambda 'return response->status_code;'
+                              body: !lambda 'return body;'
+                      # Only fires when there was no reply at all - DNS, TLS,
+                      # refused connection, or outliving ${http_timeout}.
+                      on_error:
+                        then:
+                          - lambda: 'ESP_LOGE("nfc", "QRSpool activePrinter got no response from ${base_url} (attempt %d/${retry_attempts})", attempt);'
+                          - if:
+                              condition:
+                                lambda: 'return attempt < ${retry_attempts};'
+                              then:
+                                - script.execute:
+                                    id: retry_tag
+                                    payload: !lambda 'return payload;'
+                                    slot: !lambda 'return slot;'
+                                    attempt: !lambda 'return attempt + 1;'
+            # Skipped when the printer switch above failed, so that filament
+            # settings cannot land on whichever printer happened to be active.
+            - if:
+                condition:
+                  lambda: 'return std::string("${printer_name}").empty() || id(qrspool_ok);'
+                then:
+                  - http_request.post:
+                      url: ${base_url}/setFilament
+                      request_headers:
+                        Authorization: *qrspool_auth
+                      # OS1.0|TYPE|COLOR_HEX|BRAND|MIN_TEMP|MAX_TEMP. Trailing
+                      # fields may be missing and any field may be left empty;
+                      # the API accepts empty strings for all of them.
+                      json: !lambda |-
+                        std::string f[6];
+                        size_t idx = 0, start = 0;
+                        while (idx < 6) {
+                          size_t p = payload.find('|', start);
+                          f[idx++] = payload.substr(start, p - start);
+                          if (p == std::string::npos) break;
+                          start = p + 1;
+                        }
+                        JsonObject ids = root["ids"].to<JsonObject>();
+                        ids["amsID"] = ${ams_id};
+                        ids["slotID"] = slot - 1;
+                        root["type"] = f[1];
+                        root["colorHex"] = f[2];
+                        root["brand"] = f[3];
+                        root["minTemp"] = f[4];
+                        root["maxTemp"] = f[5];
+                        ESP_LOGD("nfc", "setFilament ams %d slot %d: type=%s color=%s brand=%s", ${ams_id}, slot - 1, f[1].c_str(), f[2].c_str(), f[3].c_str());
+                      capture_response: true
+                      on_response:
+                        then:
+                          - script.execute:
+                              id: log_response
+                              what: !lambda |-
+                                char buf[32];
+                                snprintf(buf, sizeof(buf), "setFilament slot %d", slot - 1);
+                                return std::string(buf);
+                              status: !lambda 'return response->status_code;'
+                              body: !lambda 'return body;'
+                          - script.execute:
+                              id: blink_led
+                              length: 1000
+                          # The server answered, but with something worth
+                          # another attempt. Shares the attempt budget with the
+                          # no-response retries, and re-runs activePrinter too,
+                          # since it restarts send_tag from the top.
+                          - if:
+                              condition:
+                                lambda: 'return id(qrspool_retryable) && attempt < ${retry_attempts};'
+                              then:
+                                - lambda: 'ESP_LOGI("nfc", "QRSpool setFilament for slot %d will retry in ${retry_delay} (attempt %d/${retry_attempts})", slot - 1, attempt);'
+                                - script.execute:
+                                    id: retry_tag
+                                    payload: !lambda 'return payload;'
+                                    slot: !lambda 'return slot;'
+                                    attempt: !lambda 'return attempt + 1;'
+                      on_error:
+                        then:
+                          - lambda: 'ESP_LOGE("nfc", "QRSpool setFilament for slot %d got no response from ${base_url} (attempt %d/${retry_attempts})", slot - 1, attempt);'
+                          - script.execute:
+                              id: blink_led
+                              length: 1000
+                          - if:
+                              condition:
+                                lambda: 'return attempt < ${retry_attempts};'
+                              then:
+                                - script.execute:
+                                    id: retry_tag
+                                    payload: !lambda 'return payload;'
+                                    slot: !lambda 'return slot;'
+                                    attempt: !lambda 'return attempt + 1;'
+
+# Each reader only supplies its CS pin and its pair of sensors; all of the tag
+# handling lives in handle_tag / send_tag above. The reader's bambu_tag_reader
+# is passed into handle_tag as well, since reading a Bambu tag means going back
+# to that specific PN532 for a second, authenticated pass over the tag still in
+# its field.
+#
+# Each CS pin is shared by a stock reader and its bambu_tag_reader below, which
+# ESPHome only allows when both uses set allow_other_uses.
+pn532_spi:
+  - id: reader1
+    cs_pin:
+      number: ${reader_1_jumper}
+      allow_other_uses: true
+    data_rate: ${pn532_data_rate}
+    update_interval: ${pn532_poll_interval}
+    on_tag:
+      then:
+        - lambda: |-
+            bool failed = false;
+            std::string payload = id(handle_tag)(id(bambu_reader1), x, tag, *id(nfc_uid_slot1), *id(nfc_text_slot1), failed);
+            if (failed) {
+              id(blink_led).execute(50);
+              id(blink_led).execute(50);
+            } else {
+              id(blink_led).execute(100);
+            }
+            id(queue_tag).execute(payload, 1);
+  - id: reader2
+    cs_pin:
+      number: ${reader_2_jumper}
+      allow_other_uses: true
+    data_rate: ${pn532_data_rate}
+    update_interval: ${pn532_poll_interval}
+    on_tag:
+      then:
+        - lambda: |-
+            bool failed = false;
+            std::string payload = id(handle_tag)(id(bambu_reader2), x, tag, *id(nfc_uid_slot2), *id(nfc_text_slot2), failed);
+            if (failed) {
+              id(blink_led).execute(50);
+              id(blink_led).execute(50);
+            } else {
+              id(blink_led).execute(100);
+            }
+            id(queue_tag).execute(payload, 2);
+  - id: reader3
+    cs_pin:
+      number: ${reader_3_jumper}
+      allow_other_uses: true
+    data_rate: ${pn532_data_rate}
+    update_interval: ${pn532_poll_interval}
+    on_tag:
+      then:
+        - lambda: |-
+            bool failed = false;
+            std::string payload = id(handle_tag)(id(bambu_reader3), x, tag, *id(nfc_uid_slot3), *id(nfc_text_slot3), failed);
+            if (failed) {
+              id(blink_led).execute(50);
+              id(blink_led).execute(50);
+            } else {
+              id(blink_led).execute(100);
+            }
+            id(queue_tag).execute(payload, 3);
+  - id: reader4
+    cs_pin:
+      number: ${reader_4_jumper}
+      allow_other_uses: true
+    data_rate: ${pn532_data_rate}
+    update_interval: ${pn532_poll_interval}
+    on_tag:
+      then:
+        - lambda: |-
+            bool failed = false;
+            std::string payload = id(handle_tag)(id(bambu_reader4), x, tag, *id(nfc_uid_slot4), *id(nfc_text_slot4), failed);
+            if (failed) {
+              id(blink_led).execute(50);
+              id(blink_led).execute(50);
+            } else {
+              id(blink_led).execute(100);
+            }
+            id(queue_tag).execute(payload, 4);
+
+# One per reader, on the same CS pin. Only used from that reader's on_tag, when
+# the stock driver is guaranteed not to be talking to the chip itself.
+bambu_tag_reader:
+  - id: bambu_reader1
+    cs_pin:
+      number: ${reader_1_jumper}
+      allow_other_uses: true
+    data_rate: ${pn532_data_rate}
+  - id: bambu_reader2
+    cs_pin:
+      number: ${reader_2_jumper}
+      allow_other_uses: true
+    data_rate: ${pn532_data_rate}
+  - id: bambu_reader3
+    cs_pin:
+      number: ${reader_3_jumper}
+      allow_other_uses: true
+    data_rate: ${pn532_data_rate}
+  - id: bambu_reader4
+    cs_pin:
+      number: ${reader_4_jumper}
+      allow_other_uses: true
+    data_rate: ${pn532_data_rate}
+
+text_sensor:
+  - platform: template
+    name: "UID Slot 1"
+    id: nfc_uid_slot1
+  - platform: template
+    name: "Text Slot 1"
+    id: nfc_text_slot1
+  - platform: template
+    name: "UID Slot 2"
+    id: nfc_uid_slot2
+  - platform: template
+    name: "Text Slot 2"
+    id: nfc_text_slot2
+  - platform: template
+    name: "UID Slot 3"
+    id: nfc_uid_slot3
+  - platform: template
+    name: "Text Slot 3"
+    id: nfc_text_slot3
+  - platform: template
+    name: "UID Slot 4"
+    id: nfc_uid_slot4
+  - platform: template
+    name: "Text Slot 4"
+    id: nfc_text_slot4
