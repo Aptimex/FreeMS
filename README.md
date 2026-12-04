@@ -11,6 +11,11 @@ FreeMS (Free Material System) is an open-source hardware+software solution for a
 
 **This project is an active work in progress.** Everything is subject to change based on active testing results, but the core functionality is reliable enough to deserve a Beta release, and I don't anticipate the hardware requirements/design will change significantly.
 
+## How it Works
+4 PN532 RFID readers are connected to an ESP32 board and mounted next to each slot in the AMS. A combination of NFC-absorbing ferrite sheets plus aluminum foil ensure each reader can only read NFC tags on one side, so each is dedicated to reading one specific slot. 
+
+When a NFC tag containing filament data moves past a reader (typically during the filament load process), the ESP sends a POST request with the normalized filament data and printer/slot identifiers to a locally-hosted QRSpool server. That server translates the filament data into a filament profile code that Bambu printers understands and sends it to the target printer via MQTT communication, exactly like the slicer does. 
+
 ## Bill of Materials
 
 ### Software
